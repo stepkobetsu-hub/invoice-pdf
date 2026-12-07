@@ -1,8 +1,9 @@
 import { html, json } from "./core/http.js";
 import { hashOpaqueToken, isOpaqueToken } from "./core/token.js";
+import { completeMfcOAuth, downloadMfcBillingPdf, getMfcBillingById, getMfcBillingByNumber, getMfcBillingForPartnerMonth, mfcOAuthStatus, startMfcOAuth, updateMfcBilling, updateMfcPaymentStatus } from "./mfc-invoice.js";
 
 const UNAVAILABLE_REASON = "このURLは利用できません。";
-const APP_SCRIPT_ACTIONS = new Set(["getDashboard", "getSupportData", "importPartners", "deletePartner", "findStudentForPartner", "savePdf", "saveInvoiceData", "updatePaymentStatus", "deleteInvoice", "saveReceiptData", "saveReceiptPdf", "deleteReceipt", "enqueueReceiptSend", "enqueueSend", "disableDelivery", "saveSettings", "recoverQueue", "processPendingSends", "getSendBatchStatus", "getDeliveryDiagnostics"]);
+const APP_SCRIPT_ACTIONS = new Set(["getDashboard", "getSupportData", "importPartners", "deletePartner", "findStudentForPartner", "findStudentForDebitNotice", "savePdf", "saveInvoiceData", "updatePaymentStatus", "deleteInvoice", "saveReceiptData", "saveReceiptPdf", "deleteReceipt", "enqueueReceiptSend", "enqueueSend", "disableDelivery", "saveSettings", "recoverQueue", "processPendingSends", "getSendBatchStatus", "getDeliveryDiagnostics", "createDebitNoticePdfs"]);
 
 export default {
   async fetch(request, env, ctx) {
@@ -48,6 +49,10 @@ export default {
 
       if (request.method === "POST" && url.pathname === "/api/webhooks/email-provider") {
         return await receiveEmailProviderWebhook(request, env, url);
+      }
+
+      if (request.method === "GET" && url.pathname === "/oauth/mfc/callback") {
+        return await completeMfcOAuth(request, env);
       }
 
       if (url.pathname.startsWith("/api/app/")) {
@@ -129,6 +134,99 @@ async function serveAppRequest(request, env, url) {
 
   const auth = await verifyStaffSession(request, env);
   if (!auth.ok) return appJson(request, env, { ok: false, error: auth.error }, auth.status);
+
+  if (request.method === "GET" && url.pathname === "/api/app/mfc/status") {
+    const tokenRow = await env.DB.prepare("SELECT ciphertext,scope,access_expires_at FROM mfc_oauth_tokens WHERE token_id='invoice' LIMIT 1").first();
+    return appJson(request, env, { ok: true, data: mfcOAuthStatus(env, tokenRow) });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/app/mfc/oauth/start") {
+    if (!isAdministrator(auth.user)) return appJson(request, env, { ok: false, error: "ADMIN_REQUIRED" }, 403);
+    try {
+      await env.DB.prepare("DELETE FROM mfc_oauth_states WHERE expires_at<=?1").bind(new Date().toISOString()).run();
+      return appJson(request, env, { ok: true, data: await startMfcOAuth(env, auth.user) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: String(error?.message || "MFC_OAUTH_START_FAILED") }, 503);
+    }
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/app/mfc/billings/by-number") {
+    try {
+      const billing = await getMfcBillingByNumber(env, url.searchParams.get("number"));
+      return appJson(request, env, { ok: true, data: publicMfcBilling(billing) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/app/mfc/billings/by-partner-month") {
+    try {
+      const billing = await getMfcBillingForPartnerMonth(env, url.searchParams.get("name"), url.searchParams.get("month"));
+      return appJson(request, env, { ok: true, data: publicMfcBilling(billing) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
+
+  const mfcBillingMatch = url.pathname.match(/^\/api\/app\/mfc\/billings\/([A-Za-z0-9_-]{1,100})$/);
+  if (request.method === "GET" && mfcBillingMatch) {
+    try {
+      const billing = await getMfcBillingById(env, mfcBillingMatch[1]);
+      return appJson(request, env, { ok: true, data: publicMfcBilling(billing) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
+
+  const mfcPdfMatch = url.pathname.match(/^\/api\/app\/mfc\/billings\/([A-Za-z0-9_-]{1,100})\/pdf$/);
+  if (request.method === "POST" && mfcPdfMatch) {
+    try {
+      const billing = await getMfcBillingById(env, mfcPdfMatch[1]);
+      const pdf = await downloadMfcBillingPdf(env, billing);
+      const headers = appCorsHeaders(request, env);
+      headers.set("cache-control", "no-store");
+      headers.set("content-type", "application/pdf");
+      headers.set("content-disposition", `attachment; filename="${String(billing.billing_number || "invoice").replace(/[^A-Za-z0-9_-]/g, "_")}.pdf"`);
+      headers.set("x-content-type-options", "nosniff");
+      return new Response(pdf.body, { status: 200, headers });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
+
+  const mfcUpdateMatch = url.pathname.match(/^\/api\/app\/mfc\/billings\/([A-Za-z0-9_-]{1,100})\/update$/);
+  if (request.method === "POST" && mfcUpdateMatch) {
+    if (!isAdministrator(auth.user)) return appJson(request, env, { ok: false, error: "ADMIN_REQUIRED" }, 403);
+    const payload = await readJson(request);
+    if (!payload.ok) return withAppCors(payload.response, request, env);
+    if (payload.value.confirmed !== true) return appJson(request, env, { ok: false, error: "UPDATE_CONFIRMATION_REQUIRED" }, 400);
+    try {
+      const billing = await getMfcBillingById(env, mfcUpdateMatch[1]);
+      assertMfcExpectedValues(billing, payload.value.expected, payload.value.changes);
+      const updated = await updateMfcBilling(env, mfcUpdateMatch[1], payload.value.changes || {});
+      await logMfcInvoiceChange(env, auth.user, billing, "MF請求書の支払期限・振込先を更新", payload.value.changes);
+      return appJson(request, env, { ok: true, data: publicMfcBilling(updated) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
+
+  const mfcPaymentMatch = url.pathname.match(/^\/api\/app\/mfc\/billings\/([A-Za-z0-9_-]{1,100})\/payment-status$/);
+  if (request.method === "POST" && mfcPaymentMatch) {
+    if (!isAdministrator(auth.user)) return appJson(request, env, { ok: false, error: "ADMIN_REQUIRED" }, 403);
+    const payload = await readJson(request);
+    if (!payload.ok) return withAppCors(payload.response, request, env);
+    if (payload.value.confirmed !== true) return appJson(request, env, { ok: false, error: "UPDATE_CONFIRMATION_REQUIRED" }, 400);
+    try {
+      const billing = await getMfcBillingById(env, mfcPaymentMatch[1]);
+      assertMfcExpectedPaymentStatus(billing, payload.value.expectedPaymentStatus);
+      const updated = await updateMfcPaymentStatus(env, mfcPaymentMatch[1], { paymentStatus: payload.value.paymentStatus });
+      await logMfcInvoiceChange(env, auth.user, billing, "MF請求書の入金ステータスを更新", { paymentStatus: payload.value.paymentStatus });
+      return appJson(request, env, { ok: true, data: publicMfcBilling(updated) });
+    } catch (error) {
+      return appJson(request, env, { ok: false, error: mfcErrorCode(error) }, mfcErrorStatus(error));
+    }
+  }
 
   if (request.method === "GET" && url.pathname === "/api/app/dashboard") {
     const [data, support] = await Promise.all([loadInvoiceDashboard(env), loadCloudSupportData(env)]);
@@ -368,6 +466,72 @@ function appResponse(request, env, body, status = 200) {
 
 function appJson(request, env, body, status = 200) {
   return appResponse(request, env, body, status);
+}
+
+function publicMfcBilling(billing) {
+  const amount = Number(String(billing?.total_price || "0").replace(/,/g, ""));
+  return {
+    id: String(billing?.id || ""),
+    invoiceNumber: String(billing?.billing_number || ""),
+    partnerName: String(billing?.partner_name || ""),
+    title: String(billing?.title || ""),
+    dueDate: String(billing?.due_date || "").replaceAll("/", "-"),
+    amount: Number.isFinite(amount) ? amount : 0,
+    paymentStatus: normalizeMfcPaymentStatus(billing?.payment_status),
+    transferInfo: String(billing?.payment_condition || ""),
+    isLocked: billing?.is_locked === true,
+    pdfAvailable: Boolean(billing?.pdf_url),
+  };
+}
+
+function normalizeMfcPaymentStatus(value) {
+  const statuses = { "0": "未設定", "1": "未入金", "2": "入金済み", "未設定": "未設定", "未入金": "未入金", "入金済": "入金済み", "入金済み": "入金済み", "未払い": "未入金", "振込済み": "入金済み" };
+  return statuses[String(value ?? "")] || "未設定";
+}
+
+function assertMfcExpectedValues(billing, expected, changes) {
+  if (!billing || billing.is_locked === true) throw new Error(billing?.is_locked === true ? "MFC_INVOICE_LOCKED" : "MFC_INVOICE_NOT_FOUND");
+  if (!expected || typeof expected !== "object" || !changes || typeof changes !== "object") throw new Error("INVALID_UPDATE_PREVIEW");
+  const currentDueDate = String(billing.due_date || "").replaceAll("/", "-");
+  if (Object.prototype.hasOwnProperty.call(changes, "dueDate") && String(expected.dueDate || "") !== currentDueDate) throw new Error("MFC_INVOICE_CHANGED_RELOAD");
+  if (Object.prototype.hasOwnProperty.call(changes, "transferInfo") && String(expected.transferInfo ?? "") !== String(billing.payment_condition || "")) throw new Error("MFC_INVOICE_CHANGED_RELOAD");
+}
+
+function assertMfcExpectedPaymentStatus(billing, expectedStatus) {
+  if (!billing || billing.is_locked === true) throw new Error(billing?.is_locked === true ? "MFC_INVOICE_LOCKED" : "MFC_INVOICE_NOT_FOUND");
+  const statusToCode = { "未設定": "0", "未入金": "1", "入金済み": "2" };
+  const current = statusToCode[normalizeMfcPaymentStatus(billing.payment_status)];
+  if (current === undefined || String(expectedStatus) !== current) throw new Error("MFC_INVOICE_CHANGED_RELOAD");
+}
+
+function mfcErrorCode(error) {
+  const code = String(error?.message || "");
+  if (/^MFC_[A-Z0-9_]+$/.test(code)) return code;
+  if (["INVALID_INVOICE_NUMBER", "INVALID_BILLING_ID", "INVALID_PARTNER_MONTH", "INVALID_DUE_DATE", "TRANSFER_INFO_TOO_LONG", "INVALID_BILLING_UPDATE_FIELDS", "INVALID_PAYMENT_STATUS", "UPDATE_CONFIRMATION_REQUIRED", "INVALID_UPDATE_PREVIEW"].includes(code)) return code;
+  return "MFC_API_REQUEST_FAILED";
+}
+
+function mfcErrorStatus(error) {
+  const code = mfcErrorCode(error);
+  if (code === "MFC_OAUTH_REQUIRED" || code === "MFC_INVOICE_CHANGED_RELOAD" || code === "MFC_INVOICE_LOCKED") return 409;
+  if (code === "MFC_TOKEN_REFRESH_FAILED" || code === "MFC_TOKEN_REFRESH_RACE") return 503;
+  if (code === "MFC_API_UNAUTHORIZED" || code === "MFC_API_SCOPE_OR_PERMISSION" || code === "MFC_WRITE_SCOPE_REQUIRED") return 403;
+  if (code === "MFC_INVOICE_NOT_FOUND") return 404;
+  if (code === "MFC_INVOICE_NUMBER_AMBIGUOUS") return 409;
+  if (code === "MFC_API_RATE_LIMIT") return 429;
+  if (code.startsWith("INVALID_") || code.endsWith("_TOO_LONG")) return 400;
+  return 502;
+}
+
+async function logMfcInvoiceChange(env, user, billing, action, detail) {
+  try {
+    await operationLogStatement(env, String(user?.name || user?.email || "staff"), action, String(billing?.billing_number || billing?.id || ""), new Date().toISOString(), {
+      source: "MoneyForward Invoice API",
+      updatedFields: Object.keys(detail || {}).filter(key => ["dueDate", "transferInfo", "paymentStatus"].includes(key)),
+    }).run();
+  } catch (_) {
+    // The API response is authoritative; don't retry an already successful external write.
+  }
 }
 
 function withAppCors(response, request, env) {

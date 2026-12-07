@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>STEP 引落不能・振込案内作成</title>
+  <link rel="stylesheet" href="style.css?v=20261207">
+  <script src="../assets/ricoh-result.js?v=20261207-ricoh-csv" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js" integrity="sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI" crossorigin="anonymous" defer></script>
+  <script src="pdf-bundle.js?v=20261207-bundle-core" defer></script>
+  <script src="app.js?v=20261207-standalone" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div><p class="eyebrow">個別指導ステップ</p><h1>引落不能・振込案内作成</h1><p class="subhead">リコーリースTXTから対象世帯を判定し、案内と請求書を印刷用PDFにまとめます。</p></div>
+      <div class="account"><span id="staffStatus">スタッフ認証を確認中</span><a href="https://stepkobetsu-hub.github.io/seiseki-kanri/" target="_blank" rel="noopener">スタッフ画面</a></div>
+    </header>
+
+    <section class="panel">
+      <h2>1. 振替結果TXT</h2>
+      <p class="help">ファイルはブラウザー内で解析します。内容は引落対象者と金額の確認にだけ使います。</p>
+      <div class="fields">
+        <label class="upload">リコーリースTXT<input id="resultFile" type="file" accept=".txt,.csv,text/plain,text/csv"><span id="fileLabel">TXTファイルを選択</span></label>
+        <label>対象学費月<input id="subjectMonth" type="month"></label>
+        <label>口座振替日<input id="debitDate" type="date"></label>
+        <label>振込期限<input id="dueDate" type="date"></label>
+      </div>
+      <p id="parseStatus" class="notice info" role="status">TXTを選択してください。</p>
+    </section>
+
+    <section class="panel">
+      <div class="section-heading"><div><h2>2. 引落不能者と請求書</h2><p id="summary" class="help">TXTを読み込むと対象者を表示します。</p></div><button id="clearButton" class="button secondary" type="button">リセット</button></div>
+      <div class="table-scroll"><table><thead><tr><th>生徒番号</th><th>宛名・住所照合</th><th>結果</th><th>TXT金額</th><th>請求書</th><th>請求金額</th><th>差異</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">TXTを選択してください。</td></tr></tbody></table></div>
+      <div class="actions"><button id="createPdf" class="button primary" type="button" disabled>振込案内・請求書PDFを一括作成する</button></div>
+      <p id="pdfStatus" class="notice info" role="status">PDFは未作成です。</p>
+      <div id="downloads" class="downloads" hidden></div>
+    </section>
+
+    <details class="panel admin-panel">
+      <summary>管理者向け：マネーフォワード請求書の確認・更新</summary>
+      <p id="mfcStatus" class="notice info" role="status">API接続状態を確認しています。</p>
+      <div class="actions"><button id="mfcConnect" class="button secondary" type="button">マネーフォワードとOAuth接続</button><button id="mfcRefresh" class="button secondary" type="button">接続状態を更新</button></div>
+      <div class="fields"><label>請求書番号<input id="mfcNumber" inputmode="numeric" maxlength="30" placeholder="請求書番号"></label><button id="mfcSearch" class="button secondary" type="button">請求書を読み込む</button></div>
+      <div id="mfcEditor" hidden>
+        <div id="mfcInfo" class="facts"></div>
+        <form id="mfcUpdateForm" class="fields"><label>支払期限<input id="mfcDue" type="date"></label><label class="wide">振込先・支払条件<textarea id="mfcTransfer" rows="3" maxlength="250"></textarea></label><button id="mfcUpdate" class="button secondary" type="submit">確認して更新</button></form>
+        <form id="mfcPaymentForm" class="fields"><label>入金ステータス<select id="mfcPayment"><option value="0">未設定</option><option value="1">未入金</option><option value="2">入金済み</option></select></label><button id="mfcPaymentUpdate" class="button secondary" type="submit">確認して更新</button></form>
+        <p class="help">更新は管理者が個別に確認したときだけ実行されます。PDF作成処理では請求書を変更しません。</p>
+      </div>
+    </details>
+    <footer>原本シートを変更せず、一時コピーからGoogleスプレッドシートのPDFを直接出力します。請求書PDFはマネーフォワードから取得します。</footer>
+  </main>
+</body>
+</html>

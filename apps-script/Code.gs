@@ -50,6 +50,7 @@ function doPost(e) {
       getDashboard: () => getDashboard_(requestAuth, payload.syncStatuses === true), getSupportData: () => getSupportData_(requestAuth), importPartners: () => importPartners_(payload.partners || [], requestAuth),
       deletePartner: () => deletePartner_(payload.customerCode, requestAuth),
       findStudentForPartner: () => findStudentForPartner_(payload.studentCode, requestAuth),
+      findStudentForDebitNotice: () => findStudentForDebitNotice_(payload.studentCode, requestAuth),
       savePdf: () => savePdf_(payload.invoice || {}, payload.pdfBase64 || '', requestAuth), saveInvoiceData: () => saveInvoiceData_(payload.invoice || {}, requestAuth),
       updatePaymentStatus: () => updatePaymentStatus_(payload.invoiceNumber, payload.paymentStatus, payload.paymentDate, payload.paymentAmount, payload.paymentMemo, requestAuth), deleteInvoice: () => deleteInvoice_(payload.invoiceNumber, requestAuth),
       saveReceiptData: () => saveReceiptData_(payload.receipt || {}, requestAuth), saveReceiptPdf: () => saveReceiptPdf_(payload.receipt || {}, payload.pdfBase64 || '', requestAuth), deleteReceipt: () => deleteReceipt_(payload.receiptNumber, requestAuth), enqueueReceiptSend: () => enqueueReceiptSend_(payload, requestAuth),
@@ -58,7 +59,8 @@ function doPost(e) {
       recoverQueue: () => recoverStuckQueue_(requestAuth),
       processPendingSends: () => processPendingSends_(requestAuth),
       getSendBatchStatus: () => getSendBatchStatus_(payload.batchId, requestAuth),
-      getDeliveryDiagnostics: () => getDeliveryDiagnostics_(payload.invoiceNumber, requestAuth)
+      getDeliveryDiagnostics: () => getDeliveryDiagnostics_(payload.invoiceNumber, requestAuth),
+      createDebitNoticePdfs: () => createDebitNoticePdfs_(payload, requestAuth)
     };
     if (!routes[action]) throw new Error('未対応の操作です。');
     const result = {ok:true,data:routes[action]()};
@@ -68,6 +70,96 @@ function doPost(e) {
     return e && e.parameter && e.parameter.bridge === '1'
       ? bridgeResponse_(result, e.parameter.requestId || '', e.parameter.bridgeNonce || '')
       : json_(result);
+  }
+}
+
+function findStudentForDebitNotice_(studentCode, requestAuth) {
+  if (!requestAuth || requestAuth.method !== 'systemPortal' || !STEP.AUTH_PERMISSION_LEVELS.includes(String(requestAuth.permissionLevel))) throw new Error('STEPスタッフ認証を確認できません。');
+  const code = String(studentCode == null ? '' : studentCode).trim().replace(/[Ａ-Ｚａ-ｚ０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  if (!/^[A-Za-z0-9]{1,8}$/.test(code)) throw new Error('生徒番号を確認してください。');
+  const cache = CacheService.getScriptCache(), cacheKey = 'debit-notice-student:' + code.toLowerCase(), cached = cache.get(cacheKey);
+  if (cached) { try { return JSON.parse(cached); } catch (_) { cache.remove(cacheKey); } }
+  const master = SpreadsheetApp.openById(STEP.STUDENT_MASTER.SPREADSHEET_ID);
+  const sheet = master.getSheetByName(STEP.STUDENT_MASTER.SHEET_NAME);
+  if (!sheet) throw new Error('生徒マスタを確認できません。');
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) throw new Error('生徒マスタにデータがありません。');
+  const found = sheet.getRange(2,1,lastRow-1,1).createTextFinder(code).matchEntireCell(true).findNext();
+  if (!found) throw new Error('一致する生徒番号が見つかりません。');
+  const row = sheet.getRange(found.getRow(),1,1,24).getDisplayValues()[0];
+  const student = {
+    studentCode:String(row[0] || '').trim(), name:String(row[4] || '').trim(), kana:String(row[5] || '').trim(),
+    grade:String(row[9] || '').trim(), postal:String(row[19] || '').trim(), addressU:String(row[20] || '').trim(),
+    addressV:String(row[21] || '').trim(), addressW:String(row[22] || '').trim()
+  };
+  if (student.studentCode !== code || !student.name || !student.postal || !student.addressU) throw new Error('生徒番号または宛名住所が生徒マスタと一致しません。');
+  cache.put(cacheKey, JSON.stringify(student), 300);
+  return student;
+}
+
+function createDebitNoticePdfs_(payload, requestAuth) {
+  if (!requestAuth || requestAuth.method !== 'systemPortal' || !STEP.AUTH_PERMISSION_LEVELS.includes(String(requestAuth.permissionLevel))) throw new Error('STEPスタッフ認証を確認できません。');
+  const sourceSpreadsheetId = '1CIJkTlYUcUkbb8jBdFc6L8D5ubTGsxwNxFv01ten-Zk';
+  const allowedSheets = new Map([
+    [674561266, '穴封筒宛名 （未入金）'],
+    [1818545488, '穴封筒宛名 （引間）']
+  ]);
+  const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+  if (!jobs.length || jobs.length > 20) throw new Error('振込案内は1〜20件で指定してください。');
+  const normalized = jobs.map((job, index) => {
+    const studentNumber = String(job && job.studentNumber || '').trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+    const sheetId = Number(job && job.sheetId);
+    const amount = Number(job && job.amount);
+    const householdSize = Number(job && job.householdSize || 1);
+    if (!/^\d{1,8}$/.test(studentNumber) || !allowedSheets.has(sheetId) || !Number.isSafeInteger(amount) || amount < 0 || !Number.isInteger(householdSize) || householdSize < 1 || householdSize > 10) throw new Error(`${index + 1}件目の生徒番号、金額、世帯数または帳票シートが不正です。`);
+    return { studentNumber, sheetId, sheetName: allowedSheets.get(sheetId), amount, householdSize, filename: `振込案内_${studentNumber}.pdf` };
+  });
+  const subjectMonth = String(payload.subjectMonth || '');
+  const dueDate = String(payload.dueDate || '');
+  const debitDate = String(payload.debitDate || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(subjectMonth)) throw new Error('対象学費月が不正です。');
+  const parsedDue = new Date(`${dueDate}T00:00:00+09:00`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || isNaN(parsedDue.getTime()) || Utilities.formatDate(parsedDue, 'Asia/Tokyo', 'yyyy-MM-dd') !== dueDate) throw new Error('支払期限が不正です。');
+  const parsedDebit = new Date(`${debitDate}T00:00:00+09:00`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(debitDate) || isNaN(parsedDebit.getTime()) || Utilities.formatDate(parsedDebit, 'Asia/Tokyo', 'yyyy-MM-dd') !== debitDate) throw new Error('口座振替日が不正です。');
+  const [tuitionYear, tuitionMonth] = subjectMonth.split('-').map(Number);
+  const tuitionLabel = `${tuitionMonth}月分学費`;
+  const weekday = ['日', '月', '火', '水', '木', '金', '土'][parsedDue.getDay()];
+  const deadlineText = `お手数ですが、${parsedDue.getMonth() + 1}月${parsedDue.getDate()}日（${weekday}）までにお振り込みをお願いいたします。`;
+  const debitLabel = `${parsedDebit.getMonth() + 1}月${parsedDebit.getDate()}日`;
+  let copyId = '';
+  try {
+    const copy = DriveApp.getFileById(sourceSpreadsheetId).makeCopy(`一時作業用_振込案内_${Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMdd_HHmmss')}`);
+    copyId = copy.getId();
+    const spreadsheet = SpreadsheetApp.openById(copyId);
+    const results = [];
+    normalized.forEach(job => {
+      const sheet = spreadsheet.getSheetByName(job.sheetName);
+      if (!sheet) throw new Error('振込案内のテンプレートシートが見つかりません。');
+      sheet.getRange('N1').setNumberFormat('@').setValue(job.studentNumber);
+      const letterBody = job.sheetId === 1818545488
+        ? `さて、${debitLabel}の口座振替（${tuitionLabel}）が不能でした。下記の口座にお振り込みをお願いいたします。`
+        : `さて、${tuitionYear}年${tuitionMonth}月分の学費のお振り込みをいただいておりません。`;
+      sheet.getRange('B32').setNumberFormat('@').setValue(letterBody);
+      sheet.getRange('B42').setNumberFormat('@').setValue(deadlineText);
+      sheet.getRange('B45').setNumberFormat('@').setValue(job.sheetId === 1818545488
+        ? `ご兄弟姉妹様　合算金額　${job.amount.toLocaleString('ja-JP')}円（内訳は別紙ご参照ください。）`
+        : `金額　${job.amount.toLocaleString('ja-JP')}円（内訳は別紙ご参照ください。）`);
+      SpreadsheetApp.flush();
+      const response = UrlFetchApp.fetch(`https://docs.google.com/spreadsheets/d/${copyId}/export?format=pdf&gid=${sheet.getSheetId()}`, {
+        headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` }, muteHttpExceptions: true,
+      });
+      if (response.getResponseCode() !== 200 || !String(response.getHeaders()['Content-Type'] || '').toLowerCase().includes('pdf')) {
+        throw new Error(`Googleスプレッドシートから${job.studentNumber}のPDFを出力できませんでした。`);
+      }
+      const bytes = response.getBlob().getBytes();
+      if (bytes.length < 500 || bytes[0] !== 37 || bytes[1] !== 80 || bytes[2] !== 68 || bytes[3] !== 70) throw new Error('出力内容がPDFではありません。');
+      results.push({ studentNumber: job.studentNumber, sheetId: job.sheetId, filename: job.filename, amount: job.amount, pdfBase64: Utilities.base64Encode(bytes) });
+    });
+    log_('振込案内PDF作成', '', '', '', '成功', `${results.length}件（作業用コピー、元シート変更なし）`);
+    return { files: results, sourceSpreadsheetUnchanged: true };
+  } finally {
+    if (copyId) DriveApp.getFileById(copyId).setTrashed(true);
   }
 }
 
